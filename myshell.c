@@ -8,7 +8,45 @@
 #include <signal.h>
 #include <sys/errno.h>
 
+#define MAX_JOBS 10 // Tracked background jobs
+#define BUFFER_SIZE 1024
+#define PROMPT_SUFFIX "mysh~~> "
+
 #define safe_free(p) do { if ((p) != NULL) { free(p); (p) = NULL; } } while (0)
+
+/* SIGINT (Ctrl+C): keep the shell alive, but allow foreground children to terminate. */
+static volatile sig_atomic_t got_sigint = 0;
+
+static void sigint_handler(const int signum)
+{
+    (void)signum;
+    got_sigint = 1;
+    /* Async-signal-safe: helps keep the prompt on a fresh line. */
+    (void)write(STDOUT_FILENO, "\n", 1);
+}
+
+static void install_shell_signal_handlers(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigint_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Don't SA_RESTART: let getline()/waitpid() return EINTR. */
+
+    if (sigaction(SIGINT, &sa, NULL) != 0)
+        perror("sigaction(SIGINT)");
+}
+
+static void reset_child_signal_handlers(void)
+{
+    /* In child processes, restore default Ctrl+C behavior. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+}
 
 void free_string_array(char **arr)
 {
@@ -17,10 +55,6 @@ void free_string_array(char **arr)
         free(*p);
     free(arr);
 }
-
-#define MAX_JOBS 10 // Tracked background jobs
-#define BUFFER_SIZE 1024
-#define PROMPT_SUFFIX "mysh~~> "
 
 typedef struct bgjob {
     pid_t pid;
@@ -40,6 +74,14 @@ typedef enum {
     BUILTIN_EXIT,
     BUILTIN_NEEDS_PARENT
 } BuiltinResult;
+
+/**
+ * Built-in dispatch:
+ * We keep built-ins in a single table mapping command names (including aliases)
+ * to handler functions that return a BuiltinResult describing how the caller
+ * should proceed.
+ */
+typedef BuiltinResult (*BuiltinFn)(char **tokens, bgjob *jobs, int *bgjobs_counter);
 
 
 static bool is_special_char(const char c)
@@ -224,6 +266,58 @@ static bool handle_cd(char** tokens)
     return true;
 }
 
+/* Built-in wrappers used by the dispatch table. */
+
+static BuiltinResult builtin_bye(char **tokens, bgjob *jobs, int *bgjobs_counter)
+{
+    (void)tokens;
+    handle_bye(jobs, bgjobs_counter);
+    return BUILTIN_EXIT; // Unreachable: handle_bye() exits, kept for interface consistency.
+}
+
+static BuiltinResult builtin_cd(char **tokens, bgjob *jobs, int *bgjobs_counter)
+{
+    (void)jobs;
+    (void)bgjobs_counter;
+    handle_cd(tokens);
+    return BUILTIN_NEEDS_PARENT;
+}
+
+static BuiltinResult builtin_bgjobs(char **tokens, bgjob *jobs, int *bgjobs_counter)
+{
+    (void)tokens;
+    handle_bgjobs(jobs, bgjobs_counter);
+    return BUILTIN_HANDLED;
+}
+
+static BuiltinResult builtin_kill(char **tokens, bgjob *jobs, int *bgjobs_counter)
+{
+    handle_kill(tokens, jobs, bgjobs_counter);
+    return BUILTIN_HANDLED;
+}
+
+static BuiltinResult builtin_mysh(char **tokens, bgjob *jobs, int *bgjobs_counter)
+{
+    handle_mysh(tokens, jobs, bgjobs_counter);
+    return BUILTIN_HANDLED;
+}
+
+typedef struct {
+    const char *name;
+    BuiltinFn fn;
+} BuiltinDispatchEntry;
+
+/* Single source of truth for built-ins (order doesn't matter). */
+static const BuiltinDispatchEntry BUILTIN_DISPATCH[] = {
+    { "exit",   builtin_bye },
+    { "bye",    builtin_bye },
+    { "cd",     builtin_cd },
+    { "bgjobs", builtin_bgjobs },
+    { "kill",   builtin_kill },
+    { "mysh",   builtin_mysh },
+    { NULL,     NULL }
+};
+
 /**
  * @brief Builds the shell prompt string dynamically based on the user and current directory.
  *
@@ -288,6 +382,7 @@ int main(void)
     initialize_user_and_hostname(username, hostname);
 
     setvbuf(stdout, NULL, _IOLBF, 0);
+    install_shell_signal_handlers();
 
     while (true)
     {
@@ -303,7 +398,16 @@ int main(void)
         // Read line
         size_t n = 0;
         if (getline(&line, &n, stdin) == -1)
+        {
+            if (errno == EINTR)
+            {
+                clearerr(stdin);
+                safe_free(line);
+                got_sigint = 0;
+                continue;
+            }
             break;
+        }
 
         unsigned int token_count;
         char **tokens = prepare_tokens(line, &token_count);
@@ -399,31 +503,9 @@ BuiltinResult handle_builtin(char **tokens, bgjob *jobs, int *bgjobs_counter)
     if (!tokens || tokens[0] == NULL)
         return BUILTIN_NONE;
 
-    if (strcmp(tokens[0], "exit") == 0 || strcmp(tokens[0], "bye") == 0)
-    {
-        handle_bye(jobs, bgjobs_counter);
-        return BUILTIN_EXIT;
-    }
-    if (strcmp(tokens[0], "cd") == 0)
-    {
-        handle_cd(tokens);
-        return BUILTIN_NEEDS_PARENT;
-    }
-    if (strcmp(tokens[0], "bgjobs") == 0)
-    {
-        handle_bgjobs(jobs, bgjobs_counter);
-        return BUILTIN_HANDLED;
-    }
-    if (strcmp(tokens[0], "kill") == 0)
-    {
-        handle_kill(tokens, jobs, bgjobs_counter);
-        return BUILTIN_HANDLED;
-    }
-    if (strcmp(tokens[0], "mysh") == 0)
-    {
-        handle_mysh(tokens, jobs, bgjobs_counter);
-        return BUILTIN_HANDLED;
-    }
+    for (const BuiltinDispatchEntry *entry = BUILTIN_DISPATCH; entry->name != NULL; entry++)
+        if (strcmp(tokens[0], entry->name) == 0)
+            return entry->fn(tokens, jobs, bgjobs_counter);
 
     return BUILTIN_NONE;
 }
@@ -453,11 +535,9 @@ bool is_background_command(char **tokens, unsigned int *token_count)
  *
  * @param tokens The original token array (will be modified).
  * @param token_count The number of tokens in the input.
- * @param jobs Background jobs list (not used here, but passed for interface consistency).
- * @param bgjobs_counter Counter for background jobs (not used here).
  * @return A PipedSegments struct containing token subarrays and count.
  */
-static PipedSegments pipes_segmentation(char **tokens, const unsigned int token_count, bgjob *jobs, int *bgjobs_counter)
+static PipedSegments pipes_segmentation(char **tokens, const unsigned int token_count)
 {
     if (!tokens)
         return (PipedSegments) { .segments = NULL, .count = 0 };
@@ -616,7 +696,13 @@ void handle_bg_job_execution(char **tokens, bgjob *jobs, int *bgjobs_counter, ch
 void wait_for_process_completion(const char* cmd, const pid_t exec_line)
 {
     int status;
-    waitpid(exec_line, &status, 0);
+    while (waitpid(exec_line, &status, 0) == -1)
+    {
+        if (errno == EINTR)
+            continue;
+        perror("waitpid");
+        return;
+    }
     if (WIFEXITED(status))
     {
         const int exit_code = WEXITSTATUS(status);
@@ -632,7 +718,7 @@ void wait_for_process_completion(const char* cmd, const pid_t exec_line)
  * @param token_count number of tokens
  * @return a clean argv array to send to exec command
  **/
-static char** argv_construction(const char** tokens, const unsigned int token_count)
+static char** argv_construction(char *const *tokens, const unsigned int token_count)
 {
     unsigned int argc = 0;
     for (unsigned int i = 0; i < token_count; i++)
@@ -712,6 +798,7 @@ void execute_piped_commands(bgjob *jobs, int *bgjobs_counter, const PipedSegment
         if (child_pid == 0)
         {
             // Boy process
+            reset_child_signal_handlers();
             unsigned int arg_count = 0;
             while (segments.segments[i][arg_count] != NULL)
                 arg_count++;
@@ -752,14 +839,16 @@ void execute_piped_commands(bgjob *jobs, int *bgjobs_counter, const PipedSegment
         close(pipe_fds[i]);
 
     for (unsigned int i = 0; i < segments.count; i++)
-        wait(NULL);
+    {
+        while (wait(NULL) == -1 && errno == EINTR) {}
+    }
     // Free segments.segments before returning
     free(segments.segments);
 }
 
 void execute_tokens(char **tokens, unsigned int token_count, bgjob *jobs, int *bgjobs_counter)
 {
-    const PipedSegments segments = pipes_segmentation(tokens, token_count, jobs, bgjobs_counter);
+    const PipedSegments segments = pipes_segmentation(tokens, token_count);
 
     if (segments.count > 1)
     {
@@ -794,6 +883,7 @@ void execute_tokens(char **tokens, unsigned int token_count, bgjob *jobs, int *b
     // Boy process:
     if (child_pid == 0)
     {
+        reset_child_signal_handlers();
         redirect_standard_streams(infile, outfile, append);
 
         const BuiltinResult result = handle_builtin(tokens, jobs, bgjobs_counter);
